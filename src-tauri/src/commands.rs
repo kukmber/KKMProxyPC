@@ -454,7 +454,7 @@ pub fn dpi_conflict(st: State<AppState>) -> Option<DpiConflict> {
     if st.zapret.status().state == "running" {
         return None;
     }
-    winsys::find_process("winws.exe").map(|(pid, path)| DpiConflict { pid, path })
+    zapret::other_bypass().map(|(pid, path)| DpiConflict { pid, path })
 }
 
 // ---------- правила по программам ----------

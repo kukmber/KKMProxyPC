@@ -1,4 +1,4 @@
-//! Обход DPI без VPN: zapret (winws.exe + WinDivert).
+//! Обход DPI без VPN: zapret (winws2.exe/winws.exe + WinDivert).
 //!
 //! winws перехватывает исходящие пакеты драйвером WinDivert и «портит» их так,
 //! что DPI провайдера не может разобрать запрос, а сервер — понимает. Поэтому
@@ -76,38 +76,103 @@ pub struct StrategyInfo {
 /// Идентификатор своей стратегии.
 pub const CUSTOM: &str = "custom";
 
-/// Папка ядра: внутри bin\winws.exe, lists\ и .bat-файлы стратегий.
+/// Папка ядра: внутри bin\winws2.exe (или winws.exe), lists\ и .bat-файлы стратегий.
 fn core_dir(app: &AppHandle) -> Option<std::path::PathBuf> {
     cores::installed_dir(app, "zapret")
+}
+
+/// Чужой запущенный обход DPI. В наборе 2.x процесс называется winws2.exe,
+/// в старых — winws.exe; проверять нужно оба имени.
+pub fn other_bypass() -> Option<(u32, String)> {
+    winsys::find_process("winws.exe").or_else(|| winsys::find_process("winws2.exe"))
 }
 
 /// Разбирает .bat: склеивает строку запуска winws (перенос — символ `^`)
 /// и подставляет переменные, которые задаёт сам набор.
 fn parse_bat(text: &str, dir: &Path) -> Option<Vec<String>> {
     let lines: Vec<&str> = text.lines().collect();
-    let idx = lines.iter().position(|l| l.contains("winws.exe"))?;
+    // Наборы 2.x запускают winws2.exe, старые — winws.exe.
+    let idx = lines.iter().position(|l| l.contains("winws2.exe") || l.contains("winws.exe"))?;
     let mut joined = String::new();
+    let mut continued = false;
     for line in &lines[idx..] {
-        let trimmed = line.trim_end();
-        let more = trimmed.ends_with('^');
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            // В наборах 2.x аргументы разделены пустыми строками, поэтому
+            // пустая строка не обрывает команду, пока действует перенос `^`.
+            if continued {
+                continue;
+            }
+            break;
+        }
+        let cont = trimmed.ends_with('^');
         joined.push(' ');
         joined.push_str(trimmed.trim_end_matches('^').trim());
-        if !more {
+        continued = cont;
+        if !cont {
             break;
         }
     }
-    // Всё, что идёт после пути к winws.exe, — это его аргументы.
-    let args_part = joined.split("winws.exe\"").nth(1)?;
+    // Всё, что идёт после пути к бинарнику, — это его аргументы.
+    let after_exe = &joined[joined.find("winws")?..];
+    let args_part = &after_exe[after_exe.find(".exe\"")? + 5..];
     let bin = dir.join("bin").to_string_lossy().into_owned() + "\\";
     let lists = dir.join("lists").to_string_lossy().into_owned() + "\\";
+    let lua = dir.join("lua").to_string_lossy().into_owned() + "\\";
+    let (ws_options, ws_profile) = youtube_ws(dir, &lua);
     let replaced = args_part
         .replace("%BIN%", &bin)
         .replace("%LISTS%", &lists)
+        .replace("%LUA%", &lua)
         // Фильтр игр в наборе по умолчанию выключен и подменяется портом-заглушкой.
         .replace("%GameFilterTCP%", "12")
-        .replace("%GameFilterUDP%", "12");
+        .replace("%GameFilterUDP%", "12")
+        // Эти два куска service.bat подставляет на лету; мы service.bat не запускаем.
+        .replace("%YoutubeWSOptions%", &ws_options)
+        .replace("%YoutubeWSProfile%", &ws_profile);
     let args = split_args(&replaced);
     (!args.is_empty()).then_some(args)
+}
+
+/// Набор 2.x включает обход YouTube-WS отдельным профилем. Его параметры лежат
+/// не в .bat, а в service.bat; режим хранится в `utils\youtube_ws.enabled`
+/// (без файла набор включает `ws-disorder`). Повторяем эту раскладку.
+fn youtube_ws(dir: &Path, lua: &str) -> (String, String) {
+    let mode = std::fs::read_to_string(dir.join("utils").join("youtube_ws.enabled"))
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|l| l.trim().strip_prefix("mode=").map(|m| m.trim().to_string()))
+        })
+        .unwrap_or_else(|| "ws-disorder".into());
+    let (actions, extra) = match mode.as_str() {
+        "disabled" => return (String::new(), String::new()),
+        "ws-fake" => (
+            "--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 \
+             --lua-desync=multidisorder:pos=1,midsld:ip_id=zero",
+            "--blob=gz:0x00000000",
+        ),
+        "ws-disorder2" => (
+            "--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero",
+            "",
+        ),
+        // Неизвестное значение набор трактует как ws-disorder.
+        _ => ("--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero", ""),
+    };
+    let mut options = format!(
+        "--wf-tcp-empty=1 --ipcache-hostname=1 \
+         --lua-init=@\"{lua}wssize-compensate.lua\" --lua-init=@\"{lua}wssize-retry.lua\""
+    );
+    if !extra.is_empty() {
+        options.push(' ');
+        options.push_str(extra);
+    }
+    let profile = format!(
+        "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com \
+         --payload=all --in-range=-s1 --lua-desync=wssize_first_retry \
+         --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 \
+         --payload=tls_client_hello {actions} --new"
+    );
+    (options, profile)
 }
 
 /// Короткое описание стратегии: чем именно она «портит» пакеты.
@@ -116,11 +181,23 @@ fn describe(text: &str) -> String {
         return "Не рекомендуется — только если ничего другое не помогло".into();
     }
     let mut methods: Vec<String> = Vec::new();
-    for part in text.split("--dpi-desync=").skip(1) {
-        let m = part.split_whitespace().next().unwrap_or("");
-        if !m.is_empty() && !methods.iter().any(|x| x == m) {
-            methods.push(m.to_string());
+    let mut push = |name: &str| {
+        let name = name.trim();
+        if !name.is_empty() && !methods.iter().any(|x| x == name) {
+            methods.push(name.to_string());
         }
+    };
+    // Старые наборы: --dpi-desync=fake,multisplit.
+    for part in text.split("--dpi-desync=").skip(1) {
+        let value = part.split_whitespace().next().unwrap_or("");
+        for name in value.split(',') {
+            push(name);
+        }
+    }
+    // Новые (2.x): --lua-desync=fake:blob=..., каждый приём отдельным флагом.
+    for part in text.split("--lua-desync=").skip(1) {
+        let value = part.split_whitespace().next().unwrap_or("");
+        push(value.split(':').next().unwrap_or(""));
     }
     if methods.is_empty() {
         "Набор Flowseal".into()
@@ -187,9 +264,6 @@ pub fn args_of(app: &AppHandle, id: &str) -> Result<Vec<String>> {
 /// самое, что советует автор набора.
 fn ensure_youtube_quic(args: &mut Vec<String>) {
     const DOMAIN: &str = "--hostlist-domains=googlevideo.com";
-    if args.iter().any(|a| a == DOMAIN) {
-        return;
-    }
     let mut out: Vec<String> = Vec::with_capacity(args.len() + 2);
     let mut added = false;
     for (i, arg) in args.iter().enumerate() {
@@ -230,13 +304,15 @@ fn strategy_title(id: &str) -> String {
 fn build_args(args: &[String], dir: &Path) -> Vec<OsString> {
     args.iter()
         .map(|a| match a.split_once("=@") {
-            Some((key, rel)) => {
+            // `@fake/...` — заготовка пакета из bin. Абсолютный путь (Lua-скрипты
+            // набора 2.x) уже готов, его подменять нельзя.
+            Some((key, rel)) if !rel.contains(':') && !rel.starts_with("\\\\") => {
                 let mut v = OsString::from(key);
                 v.push("=");
                 v.push(dir.join("bin").join(rel.trim_start_matches("fake/")));
                 v
             }
-            None => OsString::from(a.as_str()),
+            _ => OsString::from(a.as_str()),
         })
         .collect()
 }
@@ -350,7 +426,7 @@ async fn start_inner(app: &AppHandle) -> Result<()> {
     }
     // Два обхода DPI одновременно перехватывают одни и те же пакеты через
     // WinDivert и рвут соединения — проверено: интернет пропадает целиком.
-    if let Some((pid, owner)) = winsys::find_process("winws.exe") {
+    if let Some((pid, owner)) = other_bypass() {
         bail!("Обход уже запущен другой программой:
 {owner}
 
@@ -439,7 +515,13 @@ pub async fn check(app: &AppHandle, raw_args: &[String]) -> Result<()> {
         .output()
         .await?;
     if !out.status.success() {
-        let text = String::from_utf8_lossy(&out.stderr);
+        // Ядро может писать причину и в stdout, и в stderr.
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let text = if stderr.trim().is_empty() {
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        } else {
+            stderr
+        };
         let line = text
             .lines()
             .rev()
@@ -489,6 +571,56 @@ mod tests {
         ));
         // Переносы строк склеены: профили идут одной командой.
         assert_eq!(args.iter().filter(|a| *a == "--new").count(), 1);
+    }
+
+    /// Строка запуска из набора Flowseal 2.0.0: winws2.exe, Lua и YouTube-WS.
+    const BAT2: &str = concat!(
+        "@echo off\r\n",
+        "set \"BIN=%~dp0bin\\\"\r\n",
+        "set \"LISTS=%~dp0lists\\\"\r\n",
+        "set \"LUA=%~dp0lua\\\"\r\n",
+        "start \"zapret: %~n0\" /min \"%BIN%winws2.exe\" --wf-tcp-out=80,443,%GameFilterTCP% %YoutubeWSOptions% ^\r\n",
+        "\r\n",
+        "--lua-init=@\"%LUA%blobs.lua\" ^\r\n",
+        "\r\n",
+        "--ipset-exclude=\"%LISTS%ipset-exclude.txt\" ^\r\n",
+        "\r\n",
+        "%YoutubeWSProfile% ^\r\n",
+        "\r\n",
+        "--name=\"Youtube\" --filter-tcp=443 --hostlist=\"%LISTS%list-google.txt\" ^\r\n",
+        "\r\n",
+        "--lua-desync=hostfakesplit:host=www.google.com --new\r\n"
+    );
+
+    #[test]
+    fn parses_flowseal_2_bat() {
+        let dir = Path::new(r"C:\cores\zapret");
+        let args = parse_bat(BAT2, dir).unwrap();
+        assert_eq!(args[0], "--wf-tcp-out=80,443,12", "фильтр игр заменяется заглушкой");
+        assert!(args.contains(&r"--lua-init=@C:\cores\zapret\lua\blobs.lua".to_string()));
+        assert!(args.contains(&"--wf-tcp-empty=1".to_string()), "опции YouTube-WS подставлены");
+        assert!(args.contains(&"--name=GooglevideoWS".to_string()), "профиль YouTube-WS подставлен");
+        // Абсолютный путь к Lua-скрипту не должен попасть в bin.
+        let built = build_args(&args, dir);
+        let lua = built
+            .iter()
+            .find(|a| a.to_string_lossy().ends_with("blobs.lua"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(lua, r"--lua-init=@C:\cores\zapret\lua\blobs.lua");
+        // Старая запись заготовки из bin по-прежнему разворачивается.
+        let fake = build_args(&["--dpi-desync-split-seqovl-pattern=@fake/tls.bin".into()], dir);
+        assert_eq!(
+            fake[0].to_string_lossy(),
+            r"--dpi-desync-split-seqovl-pattern=C:\cores\zapret\bin\tls.bin"
+        );
+    }
+
+    #[test]
+    fn describes_lua_methods() {
+        // В 2.x приёмы задаются через --lua-desync, а не --dpi-desync.
+        assert_eq!(describe(BAT2), "Приёмы: hostfakesplit");
     }
 
     #[test]
@@ -585,7 +717,7 @@ pub async fn autotune(app: &AppHandle, domains: Vec<String>) -> Result<Vec<Probe
     if !winsys::is_elevated() {
         bail!("Нужны права администратора: подбор запускает обход");
     }
-    if let Some((pid, owner)) = winsys::find_process("winws.exe") {
+    if let Some((pid, owner)) = other_bypass() {
         let st = app.state::<AppState>();
         if st.zapret.status().state != "running" {
             bail!("Обход уже запущен другой программой:

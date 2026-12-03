@@ -21,8 +21,9 @@ pub struct Spec {
     pub id: &'static str,
     pub title: &'static str,
     pub repo: &'static str,
-    /// Главный исполняемый файл внутри папки ядра.
-    pub exe: &'static str,
+    /// Главные исполняемые файлы внутри папки ядра, от новых к старым:
+    /// наборы умеют переименовывать бинарник (winws.exe → winws2.exe).
+    pub exes: &'static [&'static str],
     asset: fn(tag: &str, name: &str) -> bool,
     /// Куда класть файл из архива: путь внутри папки ядра или None — пропустить.
     place: fn(entry: &str) -> Option<String>,
@@ -33,7 +34,7 @@ pub const SPECS: &[Spec] = &[
         id: "mihomo",
         title: "mihomo",
         repo: "MetaCubeX/mihomo",
-        exe: "mihomo.exe",
+        exes: &["mihomo.exe"],
         // «compatible» работает на любом x86-64 процессоре, в том числе без AVX2.
         asset: |tag, name| name == format!("mihomo-windows-amd64-compatible-{tag}.zip"),
         place: |e| e.to_lowercase().ends_with(".exe").then(|| "mihomo.exe".into()),
@@ -42,7 +43,7 @@ pub const SPECS: &[Spec] = &[
         id: "tgws",
         title: "tg-ws-proxy",
         repo: "valnesfjord/tg-ws-proxy-rs",
-        exe: "tg-ws-proxy.exe",
+        exes: &["tg-ws-proxy.exe"],
         asset: |_, name| name == "tg-ws-proxy-x86_64-pc-windows-gnu.zip",
         place: |e| e.to_lowercase().ends_with(".exe").then(|| "tg-ws-proxy.exe".into()),
     },
@@ -52,12 +53,13 @@ pub const SPECS: &[Spec] = &[
         // Набор Flowseal: готовые стратегии под российских провайдеров,
         // списки сайтов и все нужные файлы в одном архиве.
         repo: "Flowseal/zapret-discord-youtube",
-        exe: "bin/winws.exe",
+        // 2.x перешёл на winws2.exe и Lua-скрипты; старые наборы оставляем рабочими.
+        exes: &["bin/winws2.exe", "bin/winws.exe"],
         asset: |tag, name| name == format!("zapret-discord-youtube-{tag}.zip"),
         place: |e| {
             // В архиве всё лежит в папке с версией — её отбрасываем.
             let rel = e.split_once('/').map_or(e, |(_, r)| r);
-            if rel.starts_with("bin/") || rel.starts_with("lists/") {
+            if rel.starts_with("bin/") || rel.starts_with("lists/") || rel.starts_with("lua/") {
                 Some(rel.to_string())
             } else if rel.ends_with(".bat") && !rel.contains('/') && rel != "service.bat" {
                 Some(rel.to_string())
@@ -95,13 +97,18 @@ fn bundled_dir(app: &AppHandle, id: &str) -> Option<PathBuf> {
     Some(res.join("cores").join(id))
 }
 
+/// Исполняемый файл ядра в папке: первый из списка, который там есть.
+fn exe_in(dir: &Path, s: &Spec) -> Option<PathBuf> {
+    s.exes.iter().map(|e| dir.join(e)).find(|p| p.exists())
+}
+
 /// Папка, из которой ядро реально запускается.
 fn active_dir(app: &AppHandle, s: &Spec) -> Option<(PathBuf, bool)> {
     let own = downloaded_dir(app, s.id);
-    if own.join(s.exe).exists() {
+    if exe_in(&own, s).is_some() {
         return Some((own, false));
     }
-    bundled_dir(app, s.id).filter(|d| d.join(s.exe).exists()).map(|d| (d, true))
+    bundled_dir(app, s.id).filter(|d| exe_in(d, s).is_some()).map(|d| (d, true))
 }
 
 pub fn info(app: &AppHandle) -> Vec<CoreInfo> {
@@ -133,10 +140,11 @@ pub fn info(app: &AppHandle) -> Vec<CoreInfo> {
 pub async fn ensure(app: &AppHandle, id: &str) -> Result<PathBuf> {
     let s = spec(id)?;
     if let Some((dir, _)) = active_dir(app, s) {
-        return Ok(dir.join(s.exe));
+        return exe_in(&dir, s).ok_or_else(|| anyhow!("в папке {} нет исполняемого файла", s.id));
     }
     install(app, s).await?;
-    Ok(downloaded_dir(app, s.id).join(s.exe))
+    let dir = downloaded_dir(app, s.id);
+    exe_in(&dir, s).ok_or_else(|| anyhow!("после установки {} нет исполняемого файла", s.id))
 }
 
 #[derive(Deserialize)]
@@ -188,9 +196,9 @@ async fn install(app: &AppHandle, s: &Spec) -> Result<String> {
     let tmp = dir.with_extension("new");
     let _ = std::fs::remove_dir_all(&tmp);
     unpack(&bytes, &tmp, s.place)?;
-    if !tmp.join(s.exe).exists() {
+    if exe_in(&tmp, s).is_none() {
         let _ = std::fs::remove_dir_all(&tmp);
-        bail!("в архиве {} нет {}", asset.name, s.exe);
+        bail!("в архиве {} нет {}", asset.name, s.exes.join(" или "));
     }
     std::fs::write(tmp.join("version"), &rel.tag_name)?;
     let old = dir.with_extension("old");
@@ -283,11 +291,25 @@ pub async fn update(app: &AppHandle, id: &str) -> Result<String> {
             }
             running
         }
-        _ => false, // tg-ws-proxy и zapret подключатся здесь же, когда появятся их разделы
+        // Ядро запускается прямо из своей папки: без остановки её не заменить.
+        "zapret" => {
+            let running = app.state::<AppState>().zapret.status().state == "running";
+            if running {
+                crate::zapret::stop(app).await?;
+            }
+            running
+        }
+        _ => false,
     };
     let result = install(app, s).await;
     if was_running {
-        vpn::start(app).await?;
+        match id {
+            "mihomo" => vpn::start(app).await?,
+            "zapret" => {
+                let _ = crate::zapret::start(app).await;
+            }
+            _ => {}
+        }
     }
     let _ = app.emit("cores", &info(app));
     result
@@ -316,7 +338,7 @@ mod tests {
                 unpack(&bytes, &dir, s.place).unwrap();
                 let files: Vec<String> = walk(&dir);
                 println!("{} {} -> {:?}", s.id, rel.tag_name, files);
-                assert!(dir.join(s.exe).exists(), "{}: нет {}", s.id, s.exe);
+                assert!(exe_in(&dir, s).is_some(), "{}: нет {}", s.id, s.exes.join(" или "));
             }
         });
     }

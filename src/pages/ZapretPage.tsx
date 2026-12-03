@@ -97,7 +97,7 @@ export function ZapretPage() {
       await api.setZapretCustom(custom);
       notify.ok("Своя стратегия проверена и сохранена");
     } catch (e) {
-      notify.error("winws не принял параметры", e);
+      notify.error("Ядро zapret не приняло параметры", e);
     } finally {
       setBusy(false);
     }
@@ -127,7 +127,7 @@ export function ZapretPage() {
 
   const rows = [
     ...strategies,
-    { id: CUSTOM, title: "Своя", about: "Аргументы winws как есть — для тех, кто знает, что пишет" },
+    { id: CUSTOM, title: "Своя", about: "Аргументы ядра zapret как есть — для тех, кто знает, что пишет" },
   ];
 
   return (
@@ -293,7 +293,7 @@ export function ZapretPage() {
               <Button appearance="primary" onClick={saveCustom} disabled={busy}>
                 Проверить и сохранить
               </Button>
-              <span className="hint">Параметры прогоняются через winws — неверный набор не сохранится.</span>
+              <span className="hint">Параметры проверяются ядром zapret — неверный набор не сохранится.</span>
             </div>
           </div>
         )}
